@@ -1,0 +1,11 @@
+*.cred
+*.crt
+*.key
+*.env
+*.sqlite3*
+__pycache__/
+node_modules/
+nxapi/
+captures/
+settings.json
+admin-verifier.json

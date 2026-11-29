@@ -1,0 +1,27 @@
+[Unit]
+Description=Nintendo Switch 2 media gallery and WebDAV backup
+Wants=network-online.target
+After=network-online.target
+Conflicts=nintendo-album-preview.service
+
+[Service]
+User=nintendo-album
+Group=nintendo-album
+StateDirectory=nintendo-album
+StateDirectoryMode=0700
+RuntimeDirectory=nintendo-album
+RuntimeDirectoryMode=0700
+Environment=LANG=C.UTF-8 LC_ALL=C.UTF-8
+EnvironmentFile=-/etc/nintendo-album.env
+ExecStart=/usr/bin/python3 /opt/nintendo-album/nintendo-admin.py
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
