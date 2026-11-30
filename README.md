@@ -17,7 +17,7 @@
 
 ## 代码来源 / Code provenance
 
-- `nintendo-admin.py` 的管理 UI、图库交互、持久任务队列、WebDAV 校验和本地清理逻辑复用 [ZAKE-Z/playstation-clip-viewer 的 Linux 管理端](https://github.com/ZAKE-Z/playstation-clip-viewer/tree/master/linux-headless)；已替换登录和素材来源。
+- `nintendo-admin.py` 的管理 UI、图库交互、持久任务队列、WebDAV 校验和本地清理逻辑复用 [ZAKE-Z/ps5-clip-download 的 Linux 管理端](https://github.com/ZAKE-Z/ps5-clip-download/tree/master/linux-headless)；已替换登录和素材来源。
 - PS5 分叉的上游是 [CallMeTak/playstation-clip-viewer](https://github.com/CallMeTak/playstation-clip-viewer)。**本项目不执行或打包上游 Flutter 代码，不调用 Sony 登录、PSN 图库 API 或 PS5 服务。** PS5 上游的 PSN 适配逻辑没有移植。
 - `nintendo-core.py` 通过子进程调用独立安装的 [nxapi](https://github.com/samuelthomas2774/nxapi)（AGPL-3.0-or-later）的 `nso auth` 和 `nso album`，本仓库不打包其实现或依赖。Nintendo 未公开面向本工具的相册 API；兼容性随服务变化。
 - This is an unofficial tool and is not affiliated with Nintendo or Sony.

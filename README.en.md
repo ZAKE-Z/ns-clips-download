@@ -38,7 +38,7 @@ Prepare your own certificate and key at `/var/lib/nintendo-album/lan-tls.crt` an
 
 ## Code provenance
 
-- The admin UI, gallery interaction, persistent task queue, WebDAV verification, and local cleanup in `nintendo-admin.py` are adapted from [ZAKE-Z/playstation-clip-viewer](https://github.com/ZAKE-Z/playstation-clip-viewer/tree/master/linux-headless) (the Linux edition of a fork of PlayStation Clip Viewer). Sign-in and media sources were replaced.
+- The admin UI, gallery interaction, persistent task queue, WebDAV verification, and local cleanup in `nintendo-admin.py` are adapted from [ZAKE-Z/ps5-clip-download](https://github.com/ZAKE-Z/ps5-clip-download/tree/master/linux-headless) (the Linux edition of a fork of PlayStation Clip Viewer). Sign-in and media sources were replaced.
 - `nintendo-core.py` shells out to a separately installed [nxapi](https://github.com/samuelthomas2774/nxapi) CLI (AGPL-3.0-or-later) for `nso auth` and `nso album`; this repository ships neither its implementation nor dependencies. Nintendo does not publish an album API for third-party tools; compatibility may change.
 - This fork's upstream is [CallMeTak/playstation-clip-viewer](https://github.com/CallMeTak/playstation-clip-viewer). **This project does not execute or bundle the upstream Flutter code and does not call Sony login, the PSN gallery API, or any PS5 service.**
 - Unofficial tool; not affiliated with Nintendo or Sony.
