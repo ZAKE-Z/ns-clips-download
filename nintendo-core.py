@@ -16,8 +16,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 STATE = Path(os.getenv("NINTENDO_STATE", "/var/lib/nintendo-album"))
 RUNTIME = Path(os.getenv("NINTENDO_RUNTIME", "/run/nintendo-album"))
-NX = json.loads(os.getenv("NINTENDO_NXAPI_COMMAND",
-                         '["/opt/nintendo-album/node", "/opt/nintendo-album/node_modules/nxapi/bin/nxapi.js"]'))
+NX = [os.getenv("NINTENDO_NODE", "/opt/nintendo-album/node"),
+      os.getenv("NINTENDO_NXAPI_JS",
+                "/opt/nintendo-album/node_modules/nxapi/bin/nxapi.js")]
 PROXY = os.getenv("NINTENDO_PROXY", "")
 LOGIN = {}
 

@@ -29,13 +29,15 @@ from urllib.error import HTTPError
 
 CORE = runpy.run_path(str(Path(__file__).with_name("nintendo-core.py")))
 Error = CORE["TestError"]
-STATE = CORE["STATE"]
+STATE = Path(os.getenv("NINTENDO_STATE", "/var/lib/nintendo-album"))
 LIBRARY = STATE / "captures"
-SOCKET = CORE["RUNTIME"] / "admin.sock"
+SOCKET = Path(os.getenv("NINTENDO_SOCKET", "/run/nintendo-album/admin.sock"))
 PORT = 18766
 TLS_CERT = Path(os.getenv("NINTENDO_TLS_CERT", str(STATE / "lan-tls.crt")))
 TLS_KEY = Path(os.getenv("NINTENDO_TLS_KEY", str(STATE / "lan-tls.key")))
 HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/data/media"))
+APP_PORT = int(os.getenv("PORT", "0") or 0)
 LAN_RANGES = tuple(ipaddress.ip_network(x) for x in
                    ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 CSRF = secrets.token_urlsafe(32)
@@ -77,23 +79,38 @@ def vault(name, payload=None):
     path = STATE / f"{name}.cred"
     if payload is None and not path.exists():
         return None
-    mode = "encrypt" if payload is not None else "decrypt"
-    args = ["systemd-creds", mode, "--user", f"--name={name}"]
-    args += ["--with-key=host", "-", "-"] if payload is not None else [str(path), "-"]
-    result = subprocess.run(args, input=json.dumps(payload).encode() if payload is not None
-                            else None, capture_output=True, timeout=10)
-    if result.returncode != 0:
-        raise Error("无法读写系统加密凭据")
+    if shutil.which("systemd-creds"):
+        mode = "encrypt" if payload is not None else "decrypt"
+        args = ["systemd-creds", mode, "--user", f"--name={name}"]
+        args += ["--with-key=host", "-", "-"] if payload is not None else [str(path), "-"]
+        result = subprocess.run(args, input=json.dumps(payload).encode() if payload is not None
+                                else None, capture_output=True, timeout=10)
+        if result.returncode != 0:
+            raise Error("无法读写系统加密凭据")
+        if payload is not None:
+            atomic(path, result.stdout)
+            return None
+        return json.loads(result.stdout)
+    # Container or other hosts without systemd-creds: 0600 JSON file fallback.
     if payload is not None:
-        atomic(path, result.stdout)
+        atomic(path, json.dumps({"plain": payload}).encode())
         return None
-    return json.loads(result.stdout)
+    try:
+        data = json.loads(path.read_bytes())
+    except ValueError:
+        raise Error("无法读取存储凭据，请在存储设置中重新保存") from None
+    return data.get("plain") if isinstance(data, dict) and "plain" in data else data
 
 
 def settings():
     path = STATE / "settings.json"
     saved = json.loads(path.read_bytes()) if path.exists() else {}
-    return {"auto": True, "auto_photos": True, **saved}
+    defaults = {"auto": True, "auto_photos": True}
+    if "storage_mode" not in saved:
+        # Existing deployments with WebDAV credentials keep their target;
+        # fresh installs (including containers) default to the local folder.
+        defaults["storage_mode"] = "webdav" if (STATE / "webdav.cred").is_file() else "local"
+    return {**defaults, **saved}
 
 
 def update_settings(**changes):
@@ -124,7 +141,71 @@ def auto_enabled(config):
 
 
 def password_required(config):
-    return config.get("web_password_required") is not False
+    return ((STATE / "admin-verifier.json").is_file()
+            and config.get("web_password_required") is not False)
+
+
+def destination():
+    """Resolve the single active backup target: ("local"|"webdav", payload)."""
+    config = settings()
+    mode = config.get("storage_mode")
+    if mode == "webdav":
+        dav = vault("webdav")
+        if not dav:
+            return None, None
+        return "webdav", dav
+    if mode == "local":
+        return "local", {"dir": MEDIA_DIR}
+    return None, None
+
+
+def destination_key(kind, dest):
+    if kind == "webdav":
+        identity = f"webdav\0{dest['url']}\0{dest['user']}"
+    else:
+        identity = f"local\0{Path(dest['dir'])}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def store_backup(kind, dest, local, digest, report=None):
+    """Copy/upload one staged capture to the active destination and verify."""
+    game, name = local.parts
+    size = (LIBRARY / local).stat().st_size
+    if kind == "webdav":
+        if report:
+            report.phase("连接 WebDAV", filename=name)
+        dav_upload(dest, local, digest, report)
+        return
+    folder = Path(dest["dir"]) / game
+    target = folder / name
+    if report:
+        report.phase("复制到本地目录", size, name)
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target.is_file() and hash_file(target) == digest:
+            return
+        temp = None
+        try:
+            if shutil.disk_usage(folder).free < max(MIN_FREE, size + MIN_FREE // 2):
+                raise Error("剩余空间不足，保留已有文件")
+            with (LIBRARY / local).open("rb") as source, \
+                    tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
+                temp = Path(out.name)
+                shutil.copyfileobj(source, out, length=1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
+            if hash_file(temp) != digest:
+                raise Error("复制结果与暂存文件不一致")
+            try:
+                os.link(temp, target)
+            except FileExistsError:
+                if hash_file(target) != digest:
+                    raise Error("同名文件内容不同，未覆盖也未改名") from None
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    except OSError:
+        raise Error("本地目录复制失败") from None
 
 
 def admin_verifier():
@@ -498,14 +579,20 @@ def sync(mode, selected=None):
     try:
         with LOCK:
             active_dav_epoch = DAV_EPOCH
-        dav = vault("webdav")
-        if not dav:
-            return "禁止下载：请先配置 WebDAV"
-        dav_check(dav)
+        dest_kind, dest = destination()
     except (Error, KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, Error) else "无法读取 WebDAV 配置"
+        reason = str(exc) if isinstance(exc, Error) else "无法读取存储设置"
         return f"禁止下载：{reason}"
-    dest_id = hashlib.sha256((dav["url"] + "\0" + dav["user"]).encode()).hexdigest()
+    if dest is None:
+        return "禁止下载：请先在「存储」设置中选择备份目标"
+    try:
+        if dest_kind == "webdav":
+            dav_check(dest)
+        else:
+            Path(dest["dir"]).mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (Error, OSError) as exc:
+        return f"禁止下载：备份目标不可用：{exc}"
+    dest_id = destination_key(dest_kind, dest)
     auto_config = settings() if mode == "auto" else {}
     saved = uploaded = failures = 0
     last_error = ""
@@ -529,8 +616,7 @@ def sync(mode, selected=None):
 
         def upload_one(identifier, path, sha):
             nonlocal uploaded
-            report.phase("连接 WebDAV", filename=Path(path).name)
-            dav_upload(dav, Path(path), sha, report)
+            store_backup(dest_kind, dest, Path(path), sha, report)
             db.execute("UPDATE captures SET uploaded_to=? WHERE id=?", (dest_id, identifier))
             db.commit()
             uploaded += 1
@@ -545,7 +631,7 @@ def sync(mode, selected=None):
                 report.finish()
             except Error as exc:
                 report.finish(failed=True)
-                return f"暂停下载：{exc}；请检查 WebDAV 后重试"
+                return f"暂停备份：{exc}；请检查存储目标后重试"
         for identifier, row, headers in downloads:
             try:
                 report.phase("连接 Nintendo", filename=row.get("title") if isinstance(row.get("title"), str) else None)
@@ -568,43 +654,50 @@ def sync(mode, selected=None):
                 report.finish()
             except Error as exc:
                 report.finish(failed=True)
-                return (f"暂停下载：{exc}；本地已新增 {saved}，WebDAV 已上传 {uploaded}。"
-                        "待上传文件已保留，请检查 WebDAV 后重试")
+                return (f"暂停备份：{exc}；暂存已新增 {saved}，备份校验 {uploaded}。"
+                        "待备份文件已保留，请检查存储目标后重试")
     return (f"{'强制重新下载' if mode == 'force' else '新增下载'} {saved}，"
-            f"WebDAV 保存并校验 {uploaded}，失败 {failures}" +
+            f"备份校验 {uploaded}，失败 {failures}" +
             (f"；最后一条：{last_error}" if last_error else ""))
 
 
-def cleanup_local_videos(selected):
-    dav = vault("webdav")
-    if not dav:
-        raise Error("未配置 WebDAV，未删除本地视频")
-    dav_check(dav)
+def cleanup_staging(selected):
+    dest_kind, dest = destination()
+    if dest is None:
+        raise Error("未配置存储目标，未清理暂存文件")
+    if dest_kind == "webdav":
+        dav_check(dest)
+    dest_id = destination_key(dest_kind, dest)
     with database() as db:
         records = [(Path(path), digest) for identifier, path, digest in db.execute(
-            "SELECT id,path,sha FROM captures WHERE kind=2 AND uploaded_to IS NOT NULL")
-            if identifier in selected]
+            "SELECT id,path,sha FROM captures WHERE kind=2 AND uploaded_to=?",
+            (dest_id,)) if identifier in selected]
     removed = released = 0
     report = TransferProgress(len(records), len(selected) - len(records))
     issues = []
     for relative, digest in records:
         path = LIBRARY / relative
-        report.phase("检查本地视频", filename=relative.name)
+        report.phase("检查暂存文件", filename=relative.name)
         try:
             if (len(relative.parts) != 2 or path.is_symlink() or
                     not path.resolve().is_relative_to(LIBRARY.resolve()) or not path.is_file()):
-                raise Error("本地文件不存在或路径不安全")
+                raise Error("暂存文件不存在或路径不安全")
             before = path.stat()
             if hash_file(path) != digest:
-                raise Error("本地视频内容已改变")
-            _, dest = dav_file_url(dav, relative)
-            check = report.phase("校验 WebDAV 副本", before.st_size, relative.name)
-            if not dav_verify(dav, dest, before.st_size, digest, check):
-                raise Error("WebDAV 副本与本地不一致")
+                raise Error("暂存文件内容已改变")
+            check = report.phase("校验备份副本", before.st_size, relative.name)
+            if dest_kind == "webdav":
+                _, target = dav_file_url(dest, relative)
+                if not dav_verify(dest, target, before.st_size, digest, check):
+                    raise Error("WebDAV 副本与暂存不一致")
+            else:
+                target = Path(dest["dir"]) / relative
+                if not target.is_file() or hash_file(target) != digest:
+                    raise Error("本地目录副本与暂存不一致")
             after = path.stat()
             if (before.st_ino, before.st_dev, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_ino, after.st_dev, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                raise Error("本地文件在校验期间发生变化")
+                raise Error("暂存文件在校验期间发生变化")
             path.unlink()
             removed += 1
             released += before.st_size
@@ -618,8 +711,8 @@ def cleanup_local_videos(selected):
         except (Error, OSError, HTTPException, ValueError) as exc:
             issues.append(str(exc) if isinstance(exc, Error) else "本地或 WebDAV 读写异常")
             report.finish(failed=True)
-    return (f"已删除 {removed} 个本地视频，释放 {released / 1024**2:.1f} MiB；"
-            f"未删除 {len(selected) - removed} 个"
+    return (f"已清理 {removed} 个暂存文件，释放 {released / 1024**2:.1f} MiB；"
+            f"未清理 {len(selected) - removed} 个"
             + ("；最近原因：" + issues[-1] if issues else ""))
 
 
@@ -704,19 +797,20 @@ def item_result(db, batch, key, state, *, category=None, detail=None, retryable=
     task_changed()
 
 
-def failure_type(detail, dav=False):
+def failure_type(detail, backup=False):
     if "超时" in detail:
         return "代理超时", True
-    if dav:
-        permanent = "不一致" in detail or "HTTP 412" in detail
-        return "WebDAV 失败", not permanent
+    if backup:
+        permanent = ("不一致" in detail or "HTTP 412" in detail
+                     or "同名文件内容不同" in detail)
+        return "备份失败", not permanent
     if "处理失败" in detail:
         return "任天堂未上传", False
     if "不安全字符" in detail or "同名文件内容不同" in detail or "没有可下载" in detail:
         return "素材不可下载", False
     if "磁盘空间" in detail or "剩余空间" in detail:
         return "磁盘空间不足", True
-    return "Nintendo 下载失败", True
+    return "下载失败", True
 
 
 def run_batch(batch):
@@ -725,7 +819,7 @@ def run_batch(batch):
     try:
         sync("check")
     except Error as exc:
-        return batch_status(batch, "waiting", f"排队等待 Nintendo：{exc}", delay=INTERVAL)
+        return batch_status(batch, "waiting", f"排队等待云服务：{exc}", delay=INTERVAL)
     with LOCK:
         if not STATUS["cloud_known"]:
             auth = STATUS["auth"]
@@ -734,16 +828,19 @@ def run_batch(batch):
         cloud = {key: (r, h) for key, r, h in CLOUD_CACHE.values()}
         epoch = DAV_EPOCH
     if auth:
-        return batch_status(batch, "waiting", f"排队等待 Nintendo：{auth}", delay=INTERVAL)
+        return batch_status(batch, "waiting", f"排队等待云服务：{auth}", delay=INTERVAL)
     try:
-        dav = vault("webdav")
-        if not dav:
-            raise Error("请配置 WebDAV")
-        dav_check(dav)
+        dest_kind, dest = destination()
+        if dest is None:
+            raise Error("请先在「存储」设置中选择备份目标")
+        if dest_kind == "webdav":
+            dav_check(dest)
+        else:
+            Path(dest["dir"]).mkdir(mode=0o700, parents=True, exist_ok=True)
     except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        description = str(exc) if isinstance(exc, Error) else "读取 WebDAV 配置失败"
-        return batch_status(batch, "waiting", f"排队等待 WebDAV：{description}", delay=INTERVAL)
-    dest_id = hashlib.sha256((dav["url"] + "\0" + dav["user"]).encode()).hexdigest()
+        description = str(exc) if isinstance(exc, Error) else "读取存储设置失败"
+        return batch_status(batch, "waiting", f"排队等待存储目标：{description}", delay=INTERVAL)
+    dest_id = destination_key(dest_kind, dest)
     with task_db() as db:
         mode = db.execute("SELECT mode FROM batches WHERE id=?", (batch,)).fetchone()[0]
         rows = db.execute("SELECT capture,title,state,path,sha FROM batch_files WHERE batch=? ORDER BY rowid",
@@ -790,14 +887,13 @@ def run_batch(batch):
             with LOCK:
                 STATUS["gallery_rev"] += 1
             try:
-                report.phase("连接 WebDAV", filename=Path(path).name)
-                dav_upload(dav, Path(path), sha, report)
+                store_backup(dest_kind, dest, Path(path), sha, report)
             except Error as exc:
-                category, retry = failure_type(str(exc), dav=True)
+                category, retry = failure_type(str(exc), backup=True)
                 if retry:
                     # Atomically store both failure and pause so a restart cannot accidentally advance.
                     db.execute("UPDATE batches SET state='paused',note=? WHERE id=?",
-                               (f"WebDAV 失败：{exc}", batch))
+                               (f"备份失败：{exc}", batch))
                 item_result(db, batch, key, "failed", category=category, detail=str(exc), retryable=retry)
                 report.finish(failed=True)
                 if retry:
@@ -866,7 +962,7 @@ def worker():
             elif mode is None:
                 mode = "auto" if auto_enabled(settings()) else "check"
             setstatus(job={"selected": "正在下载选中的素材", "force": "正在强制重新下载选中的素材",
-                           "cleanup": "正在校验并清理本地视频", "batch": f"正在处理批量任务 #{selected}",
+                           "cleanup": "正在校验备份并清理暂存", "batch": f"正在处理批量任务 #{selected}",
                            "auto": "正在自动同步素材", "check": "正在检查云端"}[mode],
                       progress=None)
             result = sync(mode, selected)
@@ -874,6 +970,21 @@ def worker():
             result = str(exc)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
             result = "任务失败：本地状态、网络或凭据异常；稍后重试"
+            if mode == "batch":
+                try:
+                    batch_status(selected, "waiting", result, delay=INTERVAL)
+                except sqlite3.Error:
+                    pass
+        except Exception as exc:
+            # Never let the worker thread die: a dead thread leaves the UI stuck.
+            import sys
+            print(f"worker crash: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            result = f"任务异常：{type(exc).__name__}；请查看服务日志"
+            if mode == "batch":
+                try:
+                    batch_status(selected, "waiting", result, delay=INTERVAL)
+                except sqlite3.Error:
+                    pass
             if mode == "batch":
                 try:
                     batch_status(selected, "waiting", result, delay=INTERVAL)
@@ -923,12 +1034,12 @@ def selected_ids(raw):
 def cleanup_ids(raw):
     parts = raw.split(",") if raw else []
     if not 1 <= len(parts) <= 10000 or any(not re.fullmatch(r"[a-f0-9]{64}", p) for p in parts):
-        raise Error("请至少选中一个已上传的本地视频")
+        raise Error("请至少选中一个已备份的暂存视频")
     keys = set(parts)
     ids = {identifier for identifier, (kind, path, saved) in archive_history().items()
            if kind == 2 and saved and (LIBRARY / path).is_file() and preview_key(identifier) in keys}
     if not ids:
-        raise Error("没有可清理的已上传本地视频")
+        raise Error("没有可清理的已备份暂存视频")
     return ids
 
 
@@ -952,6 +1063,13 @@ def expected_remote_paths(row, prior):
         return [Path(*names(row, suffix)) for suffix in ext]
     except Error:
         return []
+
+
+def dav_check_local(dest):
+    try:
+        Path(dest["dir"]).mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        raise Error("本地媒体目录不可用") from None
 
 
 def dav_probe_item(dav, paths):
@@ -985,20 +1103,33 @@ def request_dav_refresh(*, reset=False):
         DAV_WAKE.set()
 
 
-def dav_state_worker():
+def dest_state_worker():
     while True:
         DAV_WAKE.wait(INTERVAL)
         DAV_WAKE.clear()
         with LOCK:
             epoch, cloud = DAV_EPOCH, list(CLOUD_CACHE.items())
-            STATUS["dav_status"] = "正在检查 WebDAV 文件"
+            STATUS["dav_status"] = "正在检查备份文件"
         results = {}
         try:
-            dav = vault("webdav")
-            if not dav:
-                summary = "WebDAV 未配置"
+            dest_kind, dest = destination()
+            if dest is None:
+                summary = "未配置存储目标"
+            elif dest_kind == "local":
+                dav_check_local(dest)
+                history = archive_history()
+                paths = {key: expected_remote_paths(row, history.get(identifier))
+                         for key, (identifier, row, _) in cloud}
+                paths.update({preview_key(k): [Path(p)] for k, (_, p, _) in history.items()
+                              if preview_key(k) not in paths})
+                began = time.monotonic()
+                for key, candidates in paths.items():
+                    results[key] = ("present" if any(
+                        (Path(dest["dir"]) / p).is_file() and len(p.parts) == 2
+                        for p in candidates) else "missing" if candidates else "unknown")
+                summary = ("上次检查 " + datetime.now().astimezone().strftime("%H:%M:%S"))
             else:
-                dav_check(dav)
+                dav_check(dest)
                 history = archive_history()
                 paths = {key: expected_remote_paths(row, history.get(identifier))
                          for key, (identifier, row, _) in cloud}
@@ -1007,12 +1138,12 @@ def dav_state_worker():
                 began = time.monotonic()
                 with ThreadPoolExecutor(max_workers=6) as pool:
                     keys = list(paths)
-                    checks = pool.map(lambda key: dav_probe_item(dav, paths[key]), keys)
+                    checks = pool.map(lambda key: dav_probe_item(dest, paths[key]), keys)
                     results = dict(zip(keys, checks))
                 summary = ("上次检查 " + datetime.now().astimezone().strftime("%H:%M:%S")
                            + ("；部分文件无法确认" if "unknown" in results.values() else ""))
         except (Error, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
-            summary = f"WebDAV 状态未知：{exc}" if isinstance(exc, Error) else "无法检查 WebDAV 状态"
+            summary = f"备份状态未知：{exc}" if isinstance(exc, Error) else "无法检查备份状态"
         with LOCK:
             if epoch != DAV_EPOCH:
                 continue
@@ -1150,7 +1281,7 @@ PROGRESS_SCRIPT = r"""
         el("settings-message").dataset.tone = res.ok ? "ok" : "error";
         if (res.ok) {
           for (const pw of form.querySelectorAll("input[type=password]")) pw.value = "";
-          if (res.has_dav !== undefined) applyDavState(res.has_dav);
+          if (res.storage_mode !== undefined) applyStorage(res.storage_mode, !!res.storage_ready);
           showToast(res.message);
           update(true);
         }
@@ -1160,6 +1291,13 @@ PROGRESS_SCRIPT = r"""
       } finally {
         if (btn) btn.disabled = false;
       }
+    });
+  }
+
+  for (const input of document.querySelectorAll('input[name=storage_mode]')) {
+    input.addEventListener("change", () => {
+      const fields = el("webdav-fields");
+      if (fields) fields.hidden = input.value !== "webdav";
     });
   }
 
@@ -1199,12 +1337,22 @@ PROGRESS_SCRIPT = r"""
     });
   }
 
-  function applyDavState(hasDav) {
-    el("gallery-form").dataset.dav = hasDav ? "1" : "0";
+  function applyStorage(mode, ready) {
+    el("gallery-form").dataset.dav = ready ? "1" : "0";
     const pill = el("dav-pill");
-    if (pill) pill.dataset.state = hasDav ? "ok" : "warn";
-    text("dav-pill-label", hasDav ? "WebDAV 已配置" : "WebDAV 未配置");
-    text("dav-config-state", hasDav ? "已配置（不显示已保存的凭据）" : "未配置");
+    if (pill) pill.dataset.state = ready ? "ok" : "warn";
+    text("dav-pill-label", mode === "webdav" ? "存储：WebDAV" : "存储：本地目录");
+    const state = el("dav-config-state");
+    if (state) {
+      state.textContent = mode === "webdav"
+        ? "当前目标：WebDAV。已保存的凭据不会显示。"
+        : "当前目标：本地目录（" + (el("storage-path")?.textContent || "/data/media") + "）。";
+    }
+    const fields = el("webdav-fields");
+    if (fields) fields.hidden = mode !== "webdav";
+    for (const input of document.querySelectorAll('input[name=storage_mode]')) {
+      input.checked = input.value === mode;
+    }
     updateSettingsAlert();
     updateSelection();
   }
@@ -1233,7 +1381,7 @@ PROGRESS_SCRIPT = r"""
       const psnOk = s.auth === "已登录";
       const psnPill = el("psn-pill");
       if (psnPill) psnPill.dataset.state = psnOk ? "ok" : (s.auth === "检查中" ? "busy" : "warn");
-      if (s.has_dav !== undefined) applyDavState(s.has_dav);
+      if (s.storage_mode !== undefined) applyStorage(s.storage_mode, !!s.storage_ready);
       if (s.auto !== undefined && !el("auto-toggle").disabled) el("auto-toggle").checked = !!s.auto;
       if (s.auto_photos !== undefined && !el("auto-photos-toggle").disabled) el("auto-photos-toggle").checked = !!s.auto_photos;
       const dot = el("job-dot");
@@ -1484,7 +1632,7 @@ PROGRESS_SCRIPT = r"""
         view.game.textContent = item.game;
         view.captured.textContent = item.captured || "";
         view.captured.hidden = !item.captured;
-        view.badge.textContent = item.saved ? "✓ 已上传" : "";
+        view.badge.textContent = item.saved ? "✓ 已备份" : "";
         view.badge.hidden = !view.badge.textContent;
         view.checkbox.disabled = !item.selectable && !canClean(item);
         view.open.disabled = (!item.cloud || item.unavailable) && !item.local;
@@ -1497,9 +1645,9 @@ PROGRESS_SCRIPT = r"""
         }
         const states = [
           ["云端", item.cloud === null ? null : item.cloud && !item.unavailable, item.unavailable ? "任天堂未上传" : ""],
-          ["本地", item.local, ""],
-          ["上传记录", item.saved, ""],
-          ["上传文件", item.remote === "present" ? true : item.remote === "missing" ? false : null, ""]
+          ["暂存", item.local, ""],
+          ["备份记录", item.saved, ""],
+          ["备份存在", item.remote === "present" ? true : item.remote === "missing" ? false : null, ""]
         ];
         states.forEach(([label, state, reason], i) => {
           const meaning = reason || (state === true ? "是" : state === false ? "否" : "未确认");
@@ -1544,7 +1692,7 @@ PROGRESS_SCRIPT = r"""
     if (mode === "force" &&
         !window.confirm(`强制重新下载所选的 ${eligible.length} 项素材？`)) return;
     if (mode === "cleanup" &&
-        !window.confirm(`校验 WebDAV 副本后，永久删除选中的 ${eligible.length} 个本地视频？不会删除 WebDAV 或 Nintendo 文件。`)) return;
+        !window.confirm(`校验备份副本后，永久删除选中的 ${eligible.length} 个暂存视频？备份目标中的文件不受影响。`)) return;
     submitting = true;
     updateSelection();
     text("selection-message", "正在提交任务…");
@@ -1575,10 +1723,14 @@ def page(message=""):
     checked = "checked" if config.get("auto") else ""
     photos_checked = "checked" if config.get("auto_photos") else ""
     has_dav = (STATE / "webdav.cred").is_file()
-    configured = "已配置（不显示已保存的凭据）" if has_dav else "未配置"
+    storage_mode = config.get("storage_mode") or ("webdav" if has_dav else "local")
+    storage_ready = (storage_mode == "local" or (storage_mode == "webdav" and has_dav))
+    local_checked = "checked" if storage_mode == "local" else ""
+    webdav_checked = "checked" if storage_mode == "webdav" else ""
     psn_state = "ok" if st["auth"] == "已登录" else ("busy" if st["auth"] == "检查中" else "warn")
-    dav_state = "ok" if has_dav else "warn"
-    alert_hidden = " hidden" if (psn_state == "ok" and has_dav) else ""
+    dav_state = "ok" if storage_ready else "warn"
+    alert_hidden = " hidden" if (psn_state == "ok" and storage_ready) else ""
+    storage_label = "存储：本地目录" if storage_mode == "local" else ("存储：WebDAV" if has_dav else "存储：未配置")
     esc = html.escape
     csrf = f'<input type="hidden" name="csrf" value="{CSRF}">'
     notice = f'<p class="banner" role="status">{esc(message)}</p>' if message else ""
@@ -1858,6 +2010,7 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
 .field input:focus{{outline:2px solid var(--ps-glow); border-color:transparent}}
 .check-field{{display:flex; gap:.5rem; align-items:center; margin:.4rem 0 1rem; font-size:.83rem; color:var(--muted); cursor:pointer}}
 .check-field input{{accent-color:var(--ps-blue); width:1rem; height:1rem}}
+.login-steps{{margin:.2rem 0 .9rem;padding-left:1.2rem;color:var(--muted);font-size:.84rem}}
 #settings-message{{min-height:1.25em; margin:.7rem 0 0; font-size:.84rem; color:var(--ps-glow)}}
 #settings-message[data-tone=ok]{{color:#86efac}}
 #settings-message[data-tone=error]{{color:#fca5a5}}
@@ -1881,7 +2034,7 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
     <h1 class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zm6 3.5v5l4.5-2.5L10 9.5z"/></svg></span>Switch 2 媒体图库</h1>
     <div class="status-pills">
       <button type="button" class="pill" id="psn-pill" data-state="{psn_state}" data-open-settings="sony" title="点击配置 Nintendo 登录"><span class="dot"></span>Nintendo <strong id="psn-auth">{esc(st['auth'])}</strong></button>
-      <button type="button" class="pill" id="dav-pill" data-state="{dav_state}" data-open-settings="dav" title="点击配置 WebDAV"><span class="dot"></span><span id="dav-pill-label">{"WebDAV 已配置" if has_dav else "WebDAV 未配置"}</span></button>
+      <button type="button" class="pill" id="dav-pill" data-state="{dav_state}" data-open-settings="dav" title="点击配置存储"><span class="dot"></span><span id="dav-pill-label">{storage_label}</span></button>
       <span class="pill">视频 <strong id="cloud-videos">{video}</strong> · 截图 <strong id="cloud-pictures">{pic}</strong></span>
     </div>
   </div>
@@ -1889,7 +2042,7 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
     <label class="switch-pill" title="每 5 分钟自动下载新上传的视频"><input type="checkbox" id="auto-toggle" {checked}><span>自动下载视频</span></label>
     <label class="switch-pill" title="每 5 分钟自动下载新上传的截图"><input type="checkbox" id="auto-photos-toggle" {photos_checked}><span>自动下载截图</span></label>
     <button type="button" class="ps-btn ps-btn-sm" id="btn-check-cloud">刷新云端</button>
-    <button type="button" class="ps-btn ps-btn-sm" id="btn-check-dav">检查 WebDAV</button>
+    <button type="button" class="ps-btn ps-btn-sm" id="btn-check-dav">检查备份</button>
     <button type="button" class="ps-btn ps-btn-primary ps-btn-sm" data-open-settings="sony">系统设置<span class="alert-dot" id="settings-alert-dot"{alert_hidden}></span></button>
   </div>
 </div></header>
@@ -1903,7 +2056,7 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
         <strong id="job-result">{esc(st['job'])}</strong>
         <div class="job-meta">
           <span>上次更新：<span id="job-time">{esc(st['last'])}</span></span>
-          <span>WebDAV：<span id="dav-check-state">{esc(st['dav_status'])}</span></span>
+          <span>备份检查：<span id="dav-check-state">{esc(st['dav_status'])}</span></span>
           <span id="progress-connection"></span>
         </div>
       </div>
@@ -1933,30 +2086,30 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
       <button type="button" class="filter-tab" data-filter="all" aria-pressed="true">全部</button>
       <button type="button" class="filter-tab" data-filter="video" aria-pressed="false">视频</button>
       <button type="button" class="filter-tab" data-filter="photo" aria-pressed="false">截图</button>
-      <button type="button" class="filter-tab" data-filter="unsaved" aria-pressed="false">未上传</button>
-      <button type="button" class="filter-tab" data-filter="local" aria-pressed="false">本地存在</button>
+      <button type="button" class="filter-tab" data-filter="unsaved" aria-pressed="false">未备份</button>
+      <button type="button" class="filter-tab" data-filter="local" aria-pressed="false">暂存存在</button>
     </div>
     <div class="action-group">
       <button type="button" class="ps-btn ps-btn-sm" id="select-all">全选</button>
-      <button type="button" class="ps-btn ps-btn-sm" id="select-cleanup">选中可清理视频</button>
+      <button type="button" class="ps-btn ps-btn-sm" id="select-cleanup">选中可清理的暂存视频</button>
       <button type="button" class="ps-btn ps-btn-sm" id="clear-selection">取消选择</button>
       <span class="selection-meta" id="selection-count">已选 0 项</span>
     </div>
   </div>
-  <form method="post" id="gallery-form" action="/selected" data-dav="{int(has_dav)}">{csrf}
+  <form method="post" id="gallery-form" action="/selected" data-dav="{int(storage_ready)}">{csrf}
     <input type="hidden" name="selection" id="selection-input">
     <div class="action-bar">
       <div class="action-group">
         <button type="submit" class="ps-btn ps-btn-primary" name="mode" value="selected" disabled>下载选中</button>
         <button type="submit" class="ps-btn" name="mode" value="force" disabled>强制重新下载</button>
-        <button type="submit" class="ps-btn ps-btn-danger" name="mode" value="cleanup" disabled>删除本地视频</button>
+        <button type="submit" class="ps-btn ps-btn-danger" name="mode" value="cleanup" disabled>清理暂存</button>
       </div>
       <span id="selection-message" role="status"></span>
     </div>
   </form>
   <p id="gallery-empty" class="empty-note">正在读取云端素材…</p>
   <div class="captures" id="capture-grid"></div>
-  <footer class="gallery-footer">只有仍在云端的素材可下载。清理仅删除已上传且 WebDAV 副本校验通过的本地视频，保留截图、WebDAV 文件和历史记录。</footer>
+  <footer class="gallery-footer">只有仍在云端的素材可下载。素材先存入暂存目录，再备份到「存储」中选择的目标；「清理暂存」仅删除已通过备份校验的暂存文件，截图、备份文件和历史记录都保留。</footer>
 </section>
 </main>
 
@@ -1977,28 +2130,38 @@ dialog::backdrop{{background:rgba(3,7,16,.78); backdrop-filter:blur(6px)}}
     <div class="settings-panel" data-panel="sony">
       <h3>Nintendo 账号登录</h3>
       <p class="panel-desc">当前状态：<strong id="psn-auth-modal">{esc(st['auth'])}</strong>。仅支持 Switch 2 云端相册。</p>
+      <ol class="login-steps">
+        <li>点击下方按钮，在任天堂官方页面登录。</li>
+        <li>登录后在「关联外部账号」页面，<strong>右键点击「選擇此人」按钮 → 复制链接地址</strong>（简体界面显示为「选择此人」）。</li>
+        <li>回到本页，把链接粘贴到下面的输入框并提交。链接 10 分钟内有效，仅包含本次授权凭据，不要发到聊天或日志。</li>
+      </ol>
       <form method="post" action="/nintendo-start">{csrf}
         <p class="panel-desc"><a href="https://github.com/samuelthomas2774/nxapi#coral-client-authentication" target="_blank" rel="noopener noreferrer">nxapi 认证说明</a>：其第三方认证服务会收到 Nintendo 签发的身份令牌，包含账户标识。后台同步需要续期时也会使用该服务。不要在本站输入任天堂密码。</p>
         <label class="check-field"><input type="checkbox" name="consent" required>我同意使用此第三方认证服务</label>
-        <button class="ps-btn ps-btn-primary">开始任天堂登录</button>
+        <button class="ps-btn ps-btn-primary">1. 开始任天堂登录</button>
       </form>
       <div id="nintendo-callback" hidden>
-        <a id="nintendo-authorize" class="ps-btn" target="_blank" rel="noopener noreferrer">打开任天堂官方登录</a>
+        <a id="nintendo-authorize" class="ps-btn" target="_blank" rel="noopener noreferrer">2. 打开任天堂官方登录页</a>
         <form method="post" action="/login">{csrf}
-          <label class="field"><span>登录后复制「选择此人」链接</span><input name="callback" type="password" autocomplete="off" required maxlength="8192"></label>
+          <label class="field"><span>3. 粘贴「選擇此人」复制到的链接</span><input name="callback" type="password" autocomplete="off" required maxlength="8192"></label>
           <button class="ps-btn ps-btn-primary">导入任天堂会话</button>
         </form>
       </div>
     </div>
     <div class="settings-panel" data-panel="dav" hidden>
-      <h3>WebDAV 存储配置</h3>
-      <p class="panel-desc"><span id="dav-config-state">{configured}</span>。手动和自动下载均要求 WebDAV 可连接；上传失败会暂停后续下载。</p>
-      <form method="post" action="/dav">{csrf}
-        <label class="field"><span>目标目录 URL</span><input name="url" type="url" placeholder="https://nas.example/dav/PS5/" required></label>
-        <label class="field"><span>用户名</span><input name="user" autocomplete="off" required></label>
-        <label class="field"><span>密码</span><input name="password" type="password" autocomplete="new-password" required></label>
-        <label class="check-field"><input type="checkbox" name="allow_http"><span>允许局域网 HTTP（用户名和密码不经 TLS 加密）</span></label>
-        <button class="ps-btn ps-btn-primary">验证并保存</button>
+      <h3>存储</h3>
+      <p class="panel-desc"><span id="dav-config-state"></span>素材先保存到暂存目录，再备份到下面选择的目标；两个目标二选一。</p>
+      <form method="post" action="/storage">{csrf}
+        <span id="storage-path" hidden>{esc(str(MEDIA_DIR))}</span>
+        <label class="check-field"><input type="radio" name="storage_mode" value="local" {local_checked}><span>复制到指定目录（{esc(str(MEDIA_DIR))}；Docker 内固定 /data/media，脚本部署可用 MEDIA_DIR 修改）</span></label>
+        <label class="check-field"><input type="radio" name="storage_mode" value="webdav" {webdav_checked}><span>导出到 WebDAV</span></label>
+        <div id="webdav-fields" hidden>
+          <label class="field"><span>目标目录 URL</span><input name="url" type="url" placeholder="https://nas.example/dav/PS5/"></label>
+          <label class="field"><span>用户名</span><input name="user" autocomplete="off"></label>
+          <label class="field"><span>密码</span><input name="password" type="password" autocomplete="new-password"></label>
+          <label class="check-field"><input type="checkbox" name="allow_http"><span>允许局域网 HTTP（用户名和密码不经 TLS 加密）</span></label>
+        </div>
+        <button class="ps-btn ps-btn-primary">保存存储设置</button>
       </form>
     </div>
     {admin_panel}
@@ -2027,7 +2190,11 @@ class Handler(BaseHTTPRequestHandler):
     def form_reply(self, status=200, notice=""):
         if self.headers.get("Accept") == "application/json":
             config = settings()
-            payload = {"message": notice, "has_dav": (STATE / "webdav.cred").is_file(),
+            has_dav = (STATE / "webdav.cred").is_file()
+            mode = config.get("storage_mode") or ("webdav" if has_dav else "local")
+            ready = mode == "local" or (mode == "webdav" and has_dav)
+            payload = {"message": notice, "storage_mode": mode, "storage_ready": ready,
+                       "has_dav": has_dav,
                        "auto": bool(config.get("auto")), "auto_photos": bool(config.get("auto_photos"))}
             self.send_data(json.dumps(payload).encode(), "application/json", status=status)
         elif self.path == "/selected" and status == 200:
@@ -2115,6 +2282,10 @@ class Handler(BaseHTTPRequestHandler):
                                         if k not in ("sampled", "started")}
             snapshot["has_dav"] = (STATE / "webdav.cred").is_file()
             config = settings()
+            mode = config.get("storage_mode") or ("webdav" if snapshot["has_dav"] else "local")
+            snapshot["storage_mode"] = mode
+            snapshot["storage_ready"] = (mode == "local"
+                                         or (mode == "webdav" and snapshot["has_dav"]))
             snapshot["auto"] = bool(config.get("auto"))
             snapshot["auto_photos"] = bool(config.get("auto_photos"))
             self.send_data(json.dumps(snapshot).encode(), "application/json")
@@ -2294,10 +2465,11 @@ class Handler(BaseHTTPRequestHandler):
                 notice = "已安排检查，稍后刷新页面。"
             elif self.path == "/dav-refresh":
                 request_dav_refresh()
-                notice = "已安排检查 WebDAV 文件，结果会自动更新。"
+                notice = "已安排检查备份文件，结果会自动更新。"
             elif self.path == "/selected":
-                if not (STATE / "webdav.cred").is_file():
-                    raise Error("禁止下载：请先配置 WebDAV")
+                dest_kind, dest = destination()
+                if dest is None:
+                    raise Error("禁止下载：请先在「存储」设置中选择备份目标")
                 mode = fields.get("mode")
                 if mode not in ("selected", "force", "cleanup"):
                     raise Error("未知的下载方式")
@@ -2305,7 +2477,7 @@ class Handler(BaseHTTPRequestHandler):
                 ids = parse_selection(fields.get("selection", ""))
                 if mode == "cleanup":
                     queue(mode, ids)
-                    notice = f"已安排校验并清理 {len(ids)} 个本地视频。"
+                    notice = f"已安排校验并清理 {len(ids)} 个暂存文件。"
                 else:
                     batch = create_batch(mode, ids)
                     notice = f"批量任务 #{batch} 已保存：{len(ids)} 项，重启后可续跑。"
@@ -2331,12 +2503,25 @@ class Handler(BaseHTTPRequestHandler):
                     update_settings(web_password_required=enabled)
                 notice = ("网页登录密码已启用，刷新后请登录。" if enabled else
                           "网页登录密码已关闭，局域网内可直接打开。")
-            elif self.path == "/dav":
-                dav = dav_settings(fields)
-                dav_check(dav)
-                vault("webdav", dav)
-                request_dav_refresh(reset=True)
-                notice = "WebDAV 目录读取通过，配置已加密保存。上传权限在首次同步时验证。"
+            elif self.path == "/storage":
+                mode = fields.get("storage_mode")
+                if mode == "webdav":
+                    dav = dav_settings(fields)
+                    dav_check(dav)
+                    vault("webdav", dav)
+                    update_settings(storage_mode="webdav")
+                    request_dav_refresh(reset=True)
+                    notice = "WebDAV 连接测试通过，已设为备份目标。配置已加密保存；无 systemd-creds 的环境保存为 0600 文件。"
+                elif mode == "local":
+                    try:
+                        MEDIA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    except OSError:
+                        raise Error("无法创建本地媒体目录") from None
+                    update_settings(storage_mode="local")
+                    request_dav_refresh(reset=True)
+                    notice = f"已选择本地目录备份：{MEDIA_DIR}"
+                else:
+                    raise Error("请选择一个备份目标")
             elif self.path == "/admin":
                 change_admin(fields)
                 notice = "管理账号已更新，旧凭据立即失效。刷新页面并用新账号密码登录。"
@@ -2392,7 +2577,7 @@ class LanServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
     def verify_request(self, sock, address):
         try:
-            return directly_connected_lan(address[0], sock.getsockname()[0])
+            return reachable_client(address[0], sock.getsockname()[0])
         except (OSError, ValueError):
             return False
 
@@ -2417,22 +2602,70 @@ class LanServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             self.slots.release()
 
 
+def reachable_client(peer, local):
+    """Private directly-connected LAN plus loopback (SSH tunnels)."""
+    a, b = ipaddress.ip_address(peer), ipaddress.ip_address(local)
+    if a.is_loopback and b.is_loopback:
+        return True
+    return directly_connected_lan(peer, local)
+
+
+class HttpServer(LanServer):
+    """Plain-HTTP listener for container deployments (env PORT)."""
+
+    def __init__(self, port):
+        self.dns_name = os.uname().nodename.lower()
+        self.slots = threading.BoundedSemaphore(24)
+        socketserver.TCPServer.__init__(self, ("0.0.0.0", port), Handler)
+
+    def process_request_thread(self, sock, address):
+        try:
+            sock.settimeout(10)
+            super().process_request_thread(sock, address)
+        except (OSError, ValueError):
+            self.shutdown_request(sock)
+        finally:
+            self.slots.release()
+
+
 def main():
+    import faulthandler
+    import signal
+    faulthandler.register(signal.SIGUSR1, file=__import__("sys").stderr)
     os.umask(0o077)
     for key in tuple(os.environ):
         if key.lower() == "no_proxy":
             del os.environ[key]
     LIBRARY.mkdir(exist_ok=True)
-    SOCKET.unlink(missing_ok=True)
-    with Server(str(SOCKET), Handler) as server:
-        SOCKET.chmod(0o600)
-        if (STATE / "admin-verifier.json").is_file() and (TLS_CERT).is_file():
+    threads = []
+    try:
+        SOCKET.unlink(missing_ok=True)
+        socket_server = Server(str(SOCKET), Handler)
+    except OSError:
+        socket_server = None
+    if socket_server is not None:
+        def serve_socket():
+            with socket_server as server:
+                SOCKET.chmod(0o600)
+                server.serve_forever()
+        threads.append(serve_socket)
+    if (STATE / "admin-verifier.json").is_file() and (TLS_CERT).is_file():
+        try:
             lan = LanServer()
-            threading.Thread(target=lan.serve_forever, daemon=True).start()
-        threading.Thread(target=worker, daemon=True).start()
-        threading.Thread(target=dav_state_worker, daemon=True).start()
-        DAV_WAKE.set()
-        server.serve_forever()
+            threads.append(lan.serve_forever)
+        except (OSError, ValueError, ssl.SSLError):
+            pass
+    if APP_PORT:
+        threads.append(HttpServer(APP_PORT).serve_forever)
+    for target in threads:
+        threading.Thread(target=target, daemon=True).start()
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=dest_state_worker, daemon=True).start()
+    DAV_WAKE.set()
+    if threads:
+        threading.Event().wait()
+    else:
+        raise SystemExit("没有可用的监听方式：Unix 套接字与 TCP 端口都无法绑定")
 
 
 if __name__ == "__main__":

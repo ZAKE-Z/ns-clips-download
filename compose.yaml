@@ -1,0 +1,15 @@
+services:
+  switch2-album-nas:
+    image: ghcr.io/zake-z/switch2-album-nas:latest
+    container_name: switch2-album-nas
+    network_mode: host
+    environment:
+      PORT: "8092"
+      # 可选代理（任天堂登录与素材下载需要能访问 Nintendo 服务）：
+      # NINTENDO_PROXY: http://192.168.123.30:7890
+    volumes:
+      # 必选：素材保存目录，映射到宿主机（NAS）路径
+      - ./switch2-media:/data/media
+      # 配置、数据库、nxapi 会话、凭据
+      - ./switch2-config:/data/config
+    restart: unless-stopped

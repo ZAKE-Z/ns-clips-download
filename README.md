@@ -19,3 +19,14 @@
 - PS5 分叉的上游是 [CallMeTak/playstation-clip-viewer](https://github.com/CallMeTak/playstation-clip-viewer)。**本项目不执行或打包上游 Flutter 代码，不调用 Sony 登录、PSN 图库 API 或 PS5 服务。** PS5 上游的 PSN 适配逻辑没有移植。
 - `nintendo-core.py` 通过子进程调用独立安装的 [nxapi](https://github.com/samuelthomas2774/nxapi)（AGPL-3.0-or-later）的 `nso auth` 和 `nso album`，本仓库不打包其实现或依赖。Nintendo 未公开面向本工具的相册 API；兼容性随服务变化。
 - This is an unofficial tool and is not affiliated with Nintendo or Sony.
+
+## Docker 部署
+
+镜像：`ghcr.io/zake-z/switch2-album-nas`（由 GitHub Actions 自动构建，amd64）。`compose.yaml` 已预设 `PORT=8092`（host 网络直接监听宿主机 8092 端口）。`/data/media` 为必选映射；`/data/config` 保存数据库、nxapi 会话和凭据。代理用 `NINTENDO_PROXY` 环境变量。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
+
+```sh
+mkdir -p switch2-media switch2-config
+# 编辑 compose.yaml 中的路径后：
+docker compose up -d
+# 浏览器打开 http://<宿主机IP>:8092/
+```
