@@ -6,7 +6,7 @@
 
 ## Quick start / 使用
 
-1. 需要 Debian 13、Python 3、systemd、Node.js 22+ 和 npm。执行 `sudo sh install.sh`。如果需要代理，在 `/etc/nintendo-album.env` 配置 `NINTENDO_PROXY=http://proxy.example:7890`，然后重启服务。
+1. 需要 Debian 13、Python 3、systemd、Node.js 22+ 和 npm。执行 `sudo sh install.sh`。如果需要代理，在 `/etc/nintendo-album.env` 配置 `NINTENDO_PROXY=http://proxy.example:3128`，然后重启服务。
 2. 默认不开放 LAN 端口。用能访问服务 Unix socket 的受信任 SSH 账号（例如服务器管理员）建立安全隧道：`ssh -N -L 127.0.0.1:18766:/run/nintendo-album/admin.sock YOUR_ADMIN@YOUR_SERVER`。浏览器打开 `http://127.0.0.1:18766/`。若 SSH 用户不是 root，请由管理员显式授予该用户套接字访问权限，不要把套接字设为全员可写。
 3. 到 **系统设置 → Nintendo 账号登录**，阅读认证说明并确认。打开任天堂官方登录页，复制「选择此人」的授权回调链接到管理页。不要把链接贴到聊天或日志。nxapi 第三方认证服务会接收任天堂签发的身份令牌；后续续期也可能依赖该服务。
 4. 在 **WebDAV 存储**填写自己的目标目录和凭据。视频、截图默认开启自动同步。任天堂云相册只保留最近 100 项、最长 30 天。

@@ -6,7 +6,7 @@ services:
     environment:
       PORT: "8092"
       # 可选代理（任天堂登录与素材下载需要能访问 Nintendo 服务）：
-      # NINTENDO_PROXY: http://192.168.123.30:7890
+      # NINTENDO_PROXY: http://proxy.example:3128
     volumes:
       # 必选：素材保存目录，映射到宿主机（NAS）路径
       - ./switch2-media:/data/media
