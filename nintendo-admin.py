@@ -29,9 +29,9 @@ from urllib.error import HTTPError
 
 CORE = runpy.run_path(str(Path(__file__).with_name("nintendo-core.py")))
 Error = CORE["TestError"]
-STATE = Path(os.getenv("NINTENDO_STATE", "/var/lib/nintendo-album"))
+STATE = Path(os.getenv("CONFIG_DIR", "/var/lib/nintendo-album"))
 LIBRARY = STATE / "captures"
-SOCKET = Path(os.getenv("NINTENDO_SOCKET", "/run/nintendo-album/admin.sock"))
+SOCKET = STATE / "admin.sock"
 PORT = 18766
 TLS_CERT = Path(os.getenv("NINTENDO_TLS_CERT", str(STATE / "lan-tls.crt")))
 TLS_KEY = Path(os.getenv("NINTENDO_TLS_KEY", str(STATE / "lan-tls.key")))
@@ -2592,20 +2592,18 @@ def directly_connected_lan(peer, local):
     return False
 
 
-class LanServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+class _TcpBase(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Shared TCP plumbing for the LAN-TLS and plain-HTTP listeners."""
+
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
     lan = True
 
-    def __init__(self):
+    def __init__(self, address):
         self.dns_name = os.uname().nodename.lower()
-        admin_verifier()
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
-        self.context.load_cert_chain(TLS_CERT, TLS_KEY)
         self.slots = threading.BoundedSemaphore(24)
-        super().__init__(("0.0.0.0", PORT), Handler)
+        super().__init__(address, Handler)
 
     def verify_request(self, sock, address):
         try:
@@ -2624,14 +2622,13 @@ class LanServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             raise
 
     def process_request_thread(self, sock, address):
+        # Slot release stays with the concrete subclass: the TLS listener owns
+        # the wrapped connection and must not release twice.
         try:
             sock.settimeout(10)
-            with self.context.wrap_socket(sock, server_side=True) as conn:
-                super().process_request_thread(conn, address)
+            super().process_request_thread(sock, address)
         except (OSError, ValueError):
             self.shutdown_request(sock)
-        finally:
-            self.slots.release()
 
 
 def reachable_client(peer, local):
@@ -2646,13 +2643,32 @@ def reachable_client(peer, local):
     return directly_connected_lan(peer, local)
 
 
-class HttpServer(LanServer):
+class LanServer(_TcpBase):
+    """HTTPS listener for script deployments (self-signed LAN certificate)."""
+
+    def __init__(self):
+        super().__init__(("0.0.0.0", PORT))
+        admin_verifier()
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.context.load_cert_chain(TLS_CERT, TLS_KEY)
+
+    def process_request_thread(self, sock, address):
+        try:
+            sock.settimeout(10)
+            with self.context.wrap_socket(sock, server_side=True) as conn:
+                super().process_request_thread(conn, address)
+        except (OSError, ValueError):
+            self.shutdown_request(sock)
+        finally:
+            self.slots.release()
+
+
+class HttpServer(_TcpBase):
     """Plain-HTTP listener for container deployments (env PORT)."""
 
     def __init__(self, port):
-        self.dns_name = os.uname().nodename.lower()
-        self.slots = threading.BoundedSemaphore(24)
-        socketserver.TCPServer.__init__(self, ("0.0.0.0", port), Handler)
+        super().__init__(("0.0.0.0", port))
 
     def verify_request(self, sock, address):
         try:

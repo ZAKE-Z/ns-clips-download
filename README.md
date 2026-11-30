@@ -13,7 +13,7 @@
 3. 到 **系统设置 → Nintendo 账号登录**，阅读认证说明并确认。打开任天堂官方登录页，复制「选择此人」的授权回调链接到管理页。不要把链接贴到聊天或日志。nxapi 第三方认证服务会接收任天堂签发的身份令牌；后续续期也可能依赖该服务。
 4. 在 **WebDAV 存储**填写自己的目标目录和凭据。视频、截图默认开启自动同步。任天堂云相册只保留最近 100 项、最长 30 天。
 
-要启用 LAN HTTPS，请准备你自己的证书和私钥 `/var/lib/nintendo-album/lan-tls.crt`、`lan-tls.key`，仅允许运行用户读取私钥，再执行 `sudo python3 /opt/nintendo-album/set-web-password.py` 和 `sudo systemctl restart nintendo-album`。LAN HTTPS 仅接受私有直连 IPv4 网段。不要对公网做端口映射。`/var/lib/nintendo-album/` 包含 nxapi 私有会话文件、归档数据库及加密 WebDAV 凭据，应限制访问，禁止提交到仓库。
+要启用 LAN HTTPS，请准备你自己的证书和私钥 `/var/lib/nintendo-album/lan-tls.crt`、`lan-tls.key`，仅允许运行用户读取私钥，再执行 `# (optional) dashboard password tool was removed with the script deployment` 和 `sudo systemctl restart nintendo-album`。LAN HTTPS 仅接受私有直连 IPv4 网段。不要对公网做端口映射。`/var/lib/nintendo-album/` 包含 nxapi 私有会话文件、归档数据库及加密 WebDAV 凭据，应限制访问，禁止提交到仓库。
 
 ## 代码来源 / Code provenance
 

@@ -14,12 +14,12 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-STATE = Path(os.getenv("NINTENDO_STATE", "/var/lib/nintendo-album"))
+STATE = Path(os.getenv("CONFIG_DIR", "/var/lib/nintendo-album"))
 RUNTIME = Path(os.getenv("NINTENDO_RUNTIME", "/run/nintendo-album"))
 NX = [os.getenv("NINTENDO_NODE", "/opt/nintendo-album/node"),
       os.getenv("NINTENDO_NXAPI_JS",
                 "/opt/nintendo-album/node_modules/nxapi/bin/nxapi.js")]
-PROXY = os.getenv("NINTENDO_PROXY", "")
+PROXY = os.getenv("PROXY", "")
 LOGIN = {}
 
 
