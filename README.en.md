@@ -15,11 +15,12 @@ Nintendo's API does not expose the console's original filenames: files are named
 
 ## Docker deployment
 
-Image: `ghcr.io/zake-z/switch2-album-nas` (built by GitHub Actions, amd64). The bundled `compose.yaml` presets `PORT=8092` (host networking listens directly on host port 8092). For bridge port mapping, comment out `network_mode`, enable `ports: ["8092:80"]`, and set `TRUSTED_SUBNETS` (for example `172.16.0.0/12`; with bridge, all forwarded clients share the docker gateway IP, so subnet gating applies to the docker network rather than individual clients). `/data/media` is a required mapping; `/data/config` keeps the database, nxapi session, and credentials.
+Image: `ghcr.io/zake-z/switch2-album-nas` (built by GitHub Actions, amd64). The bundled `compose.yaml` presets `PORT=8092` (host networking listens directly on host port 8092). For bridge port mapping, comment out `network_mode`, enable `ports: ["8092:80"]`, and set `TRUSTED_SUBNETS` (for example `172.16.0.0/12`; with bridge, all forwarded clients share the docker gateway IP, so subnet gating applies to the docker network rather than individual clients). `/data/media` is a required mapping. Deployment parameters (port, proxy, trusted subnets) are pre-declared in `.env.example`; copy it to `.env` and edit values only.  `/data/config` keeps the database, nxapi session, and credentials.
 
 ```sh
 mkdir -p switch2-media switch2-config
-# adjust paths in compose.yaml, then:
+cp .env.example .env      # every deployment knob is pre-declared here
+# edit .env: PORT is the only value you normally change
 docker compose up -d
 # open http://<host-ip>:8092/
 ```

@@ -1,5 +1,7 @@
 # Nintendo Switch 2 Album NAS
 
+简体中文 · [English](README.en.md)
+
 在 Debian 上浏览和备份 **Switch 2 云相册**中的视频和截图。初代 Switch 没有此云相册，本项目不支持初代 Switch 导入。
 
 功能包括相册预览、状态和筛选、批量下载与重试、视频和截图自动同步、WebDAV 上传及回读校验、校验副本后清理本地视频。Nintendo API 未提供主机上的原始文件名：文件以游戏名、素材 ID 短哈希和 UTC 截取时间命名，按游戏归档。
@@ -22,11 +24,12 @@
 
 ## Docker 部署
 
-镜像：`ghcr.io/zake-z/switch2-album-nas`（由 GitHub Actions 自动构建，amd64）。`compose.yaml` 已预设 `PORT=8092`（host 网络直接监听宿主机 8092 端口）。`/data/media` 为必选映射；`/data/config` 保存数据库、nxapi 会话和凭据。代理用 `NINTENDO_PROXY` 环境变量。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
+镜像：`ghcr.io/zake-z/switch2-album-nas`（由 GitHub Actions 自动构建，amd64）。`compose.yaml` 已预设 `PORT=8092`（host 网络直接监听宿主机 8092 端口）。`/data/media` 为必选映射；`/data/config` 保存数据库、nxapi 会话和凭据。代理用 `NINTENDO_PROXY` 环境变量。部署参数（端口、代理、信任网段）已在 `.env.example` 预留；复制为 `.env` 后只改数值。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
 
 ```sh
 mkdir -p switch2-media switch2-config
-# 编辑 compose.yaml 中的路径后：
+cp .env.example .env      # 所有部署参数都预留在这里
+# 编辑 .env：通常只需修改 PORT 的数字
 docker compose up -d
 # 浏览器打开 http://<宿主机IP>:8092/
 ```

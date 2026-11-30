@@ -1,12 +1,18 @@
+# ==================== 部署配置 ====================
+# 实际部署只需编辑同目录下的 .env 文件（把 .env.example 复制为 .env 后改数字即可）
 services:
   switch2-album-nas:
     image: ghcr.io/zake-z/switch2-album-nas:latest
     container_name: switch2-album-nas
+    # 默认 host 网络：真实来源 IP，免密码 + 同网段限制生效（Linux 宿主机）。
+    # 改用 bridge 端口映射：注释掉 network_mode，启用 ports，并在 .env 里设置 TRUSTED_SUBNETS
     network_mode: host
+    # ports:
+    #   - "${PORT:-8092}:80"
     environment:
-      PORT: "8092"
-      # 可选代理（任天堂登录与素材下载需要能访问 Nintendo 服务）：
-      # NINTENDO_PROXY: http://proxy.example:3128
+      PORT: ${PORT:-8092}
+      NINTENDO_PROXY: ${NINTENDO_PROXY:-}
+      TRUSTED_SUBNETS: ${TRUSTED_SUBNETS:-}
     volumes:
       # 必选：素材保存目录，映射到宿主机（NAS）路径
       - ./switch2-media:/data/media
