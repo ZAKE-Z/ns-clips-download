@@ -24,7 +24,7 @@
 
 ## Docker 部署
 
-镜像：`ghcr.io/zake-z/ns2-cli-download`（由 GitHub Actions 自动构建，amd64）。`compose.yaml` 已预设 `PORT=8092`（host 网络直接监听宿主机 8092 端口）。`/data/media` 为必选映射；`/data/config` 保存数据库、nxapi 会话和凭据。代理用 `NINTENDO_PROXY` 环境变量。部署参数（端口、代理、信任网段）已在 `.env.example` 预留；复制为 `.env` 后只改数值。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
+镜像：`ghcr.io/zake-z/ns2-clip-download`（由 GitHub Actions 自动构建，amd64）。`compose.yaml` 已预设 `PORT=8092`（host 网络直接监听宿主机 8092 端口）。`/data/media` 为必选映射；`/data/config` 保存数据库、nxapi 会话和凭据。代理用 `NINTENDO_PROXY` 环境变量。部署参数（端口、代理、信任网段）已在 `.env.example` 预留；复制为 `.env` 后只改数值。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
 
 ```sh
 mkdir -p switch2-media switch2-config
