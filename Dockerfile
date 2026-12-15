@@ -3,6 +3,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 util-linux ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 ENV PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUTF8=1 \
     CONFIG_DIR=/data/config \
     MEDIA_DIR=/data/media \
     PORT=8092 \
