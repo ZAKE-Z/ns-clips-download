@@ -8,6 +8,8 @@ Nintendo's API does not expose the console's original filenames: files are named
 
 ## Docker deployment
 
+> fnOS users: when creating a container from the image in Docker → Images, fnOS pre-fills the container name from the image namespace (`zake-z`). Change it to `nsclip` in the container-name field, or deploy with `compose.yaml` (already sets `container_name: nsclip`).
+
 Image: `ghcr.io/zake-z/ns-gallery-dl` (built by GitHub Actions, amd64). Default container name: `nsclip`. Default host port **8092** maps to container port **8092**.
 
 The bundled `compose.yaml` and the image preset `PORT`, `PROXY`, and `TRUSTED_SUBNETS`; leave `PROXY` empty to disable the proxy. `/data/media` is a required mapping. `/data/config` is optional and keeps the database, nxapi session, and credentials; without it, data inside the container is lost when the container is removed. Private LAN and loopback clients are allowed by default, including bridge port mappings; set `TRUSTED_SUBNETS` only for additional source networks. Storage defaults to the local folder (`/data/media`) and can be switched to WebDAV.

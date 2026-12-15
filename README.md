@@ -8,6 +8,8 @@
 
 ## Docker 部署
 
+> 飞牛 fnOS 用户：在「Docker → 镜像」里用镜像创建容器时，fnOS 会拿镜像路径里的命名空间（`zake-z`）预填容器名称。请把容器名改为 `nsclip`，或直接用仓库里的 `compose.yaml` 部署（已写入 `container_name: nsclip`）。
+
 镜像：`ghcr.io/zake-z/ns-gallery-dl`（由 GitHub Actions 自动构建，amd64）。默认容器名：`nsclip`。宿主机默认端口 **8092** 映射到容器 **8092**。
 
 `compose.yaml` 与镜像预设了 `PORT`、`PROXY`、`TRUSTED_SUBNETS`（`PROXY` 留空即不使用代理）。`/data/media` 为必选映射；`/data/config` 为可选映射，保存数据库、nxapi 会话和凭据（不映射则删除容器后丢失）。默认允许局域网私有地址与本机回环访问（包括 bridge 端口映射），只有额外来源网段才需要填写 `TRUSTED_SUBNETS`。存储设置默认「复制到指定目录」(`/data/media`)；也可切换为 WebDAV。
