@@ -15,10 +15,10 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 STATE = Path(os.getenv("CONFIG_DIR", "/var/lib/nintendo-album"))
-RUNTIME = Path(os.getenv("NINTENDO_RUNTIME", "/run/nintendo-album"))
-NX = [os.getenv("NINTENDO_NODE", "/opt/nintendo-album/node"),
-      os.getenv("NINTENDO_NXAPI_JS",
-                "/opt/nintendo-album/node_modules/nxapi/bin/nxapi.js")]
+RUNTIME = Path(os.getenv("NINTENDO_RUNTIME", str(STATE / "runtime")))
+NX = [os.getenv("NINTENDO_NODE") or shutil.which("node") or "/usr/local/bin/node",
+      os.getenv("NINTENDO_NXAPI_JS") or str(
+          Path(__file__).resolve().with_name("node_modules") / "nxapi/bin/nxapi.js")]
 PROXY = os.getenv("PROXY", "").strip()
 LOGIN = {}
 
@@ -78,7 +78,12 @@ def media_extension(head, kind):
 
 
 def env():
-    env = dict(HOME=str(RUNTIME), XDG_STATE_HOME=str(RUNTIME), PATH="/usr/bin:/bin",
+    try:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env = dict(HOME=str(RUNTIME), XDG_STATE_HOME=str(RUNTIME),
+               PATH="/usr/local/bin:/usr/bin:/bin",
                LANG="C.UTF-8", NXAPI_SKIP_UPDATE_CHECK="1", NXAPI_DEBUG_FILE="0",
                NXAPI_USER_AGENT="NintendoAlbumNAS/0.1")
     if PROXY:

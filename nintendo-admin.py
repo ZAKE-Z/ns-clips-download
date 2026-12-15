@@ -2474,7 +2474,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         host = self.headers.get("Host")
-        scheme = "https" if getattr(self.server, "lan", False) else "http"
+        scheme = getattr(self.server, "scheme", "http")
         # Pages already open with the previous no-referrer policy can send
         # Origin: null. They still need a valid page CSRF token below.
         if (not self.permitted()
@@ -2502,7 +2502,7 @@ class Handler(BaseHTTPRequestHandler):
                 with SESSION_LOCK:
                     CORE["start"](owner)
                     url = CORE["pending"](owner)
-                secure = "; Secure" if getattr(self.server, "lan", False) else ""
+                secure = "; Secure" if getattr(self.server, "scheme", "") == "https" else ""
                 self.send_data(json.dumps({"message": "请打开任天堂官方登录页", "url": url}).encode(),
                                "application/json", headers={
                     "Set-Cookie": f"nintendo_flow={owner}; Path=/login; HttpOnly; SameSite=Strict; Max-Age=600{secure}",
@@ -2607,6 +2607,7 @@ class _TcpBase(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = 64
     lan = True
+    scheme = "http"
 
     def __init__(self, address):
         self.dns_name = os.uname().nodename.lower()
@@ -2660,6 +2661,8 @@ def reachable_client(peer, local):
 
 class LanServer(_TcpBase):
     """HTTPS listener for script deployments (self-signed LAN certificate)."""
+
+    scheme = "https"
 
     def __init__(self):
         super().__init__(("0.0.0.0", PORT))

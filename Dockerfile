@@ -7,7 +7,10 @@ ENV PYTHONUNBUFFERED=1 \
     MEDIA_DIR=/data/media \
     PORT=8092 \
     PROXY= \
-    TRUSTED_SUBNETS=
+    TRUSTED_SUBNETS= \
+    NINTENDO_NODE=/usr/local/bin/node \
+    NINTENDO_NXAPI_JS=/app/node_modules/nxapi/bin/nxapi.js \
+    NINTENDO_RUNTIME=/data/config/runtime
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --ignore-scripts --no-audit --no-fund
