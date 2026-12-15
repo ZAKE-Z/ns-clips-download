@@ -299,6 +299,48 @@ def migrate_legacy_media(root):
         pass
 
 
+def migrate_ascii_filenames(root):
+    """Rename old Unicode NS filenames to NS2_<hash>_<UTC>.<ext>."""
+    root = Path(root)
+    pattern = re.compile(
+        r"^.+_([0-9a-f]{12})_(\d{14})\.(jpg|jpeg|png|webp|mp4|webm)$", re.IGNORECASE)
+    try:
+        folders = [p for p in root.iterdir()
+                   if p.is_dir() and not p.is_symlink() and p.name != "Nintendo Switch 2"]
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            files = list(folder.iterdir())
+        except OSError:
+            continue
+        for path in files:
+            if not path.is_file() or path.is_symlink() or path.name.isascii():
+                continue
+            match = pattern.match(path.name)
+            if not match:
+                continue
+            target = folder / (
+                f"NS2_{match.group(1).lower()}_{match.group(2)}.{match.group(3).lower()}")
+            try:
+                if target.exists():
+                    if _same_file_hash(target, path.stat().st_size, hash_file(path)):
+                        path.unlink()
+                    continue
+                os.replace(path, target)
+                try:
+                    os.chmod(target, 0o644)
+                except OSError:
+                    pass
+            except OSError:
+                continue
+
+
+def migrate_local_media(root):
+    migrate_legacy_media(root)
+    migrate_ascii_filenames(root)
+
+
 def store_backup(kind, dest, local, digest, report=None):
     """Copy/upload one staged capture to the active destination and verify."""
     game, name = local.parts
@@ -409,8 +451,18 @@ def names(row, ext):
     title = safe_component(row.get("title"))
     match = re.fullmatch(r"(.+)_\d{14}(?:\.[a-zA-Z0-9]+)?", title)
     game = safe_component(row.get("sceTitleName") or (match[1] if match else "未分类"))
-    # Keep Nintendo's title verbatim; the CDN format determines the suffix.
-    filename = title if title.lower().endswith("." + ext) else title + "." + ext
+    # Keep the game folder in its real Unicode name. ASCII filenames such as
+    # English game titles stay readable; non-ASCII filenames use an ASCII-only
+    # NS2_<hash>_<UTC> name so SMB/NAS clients do not fall back to mangled 8.3 names.
+    if title.isascii():
+        filename = title if title.lower().endswith("." + ext) else title + "." + ext
+    else:
+        tag = re.search(r"_([0-9a-f]{12})_(\d{14})(?:\.[a-zA-Z0-9]+)?$", title, re.IGNORECASE)
+        if tag:
+            stem = f"NS2_{tag.group(1).lower()}_{tag.group(2)}"
+        else:
+            stem = f"NS2_{hashlib.sha256(title.encode('utf-8')).hexdigest()[:12]}"
+        filename = f"{stem}.{ext}"
     return game, safe_component(filename)
 
 
@@ -730,7 +782,7 @@ def sync(mode, selected=None):
             dav_check(dest)
         else:
             Path(dest["dir"]).mkdir(mode=0o755, parents=True, exist_ok=True)
-            migrate_legacy_media(dest["dir"])
+            migrate_local_media(dest["dir"])
     except (Error, OSError) as exc:
         return f"禁止下载：备份目标不可用：{exc}"
     dest_id = destination_key(dest_kind, dest)
@@ -977,7 +1029,7 @@ def run_batch(batch):
             dav_check(dest)
         else:
             Path(dest["dir"]).mkdir(mode=0o755, parents=True, exist_ok=True)
-            migrate_legacy_media(dest["dir"])
+            migrate_local_media(dest["dir"])
     except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         description = str(exc) if isinstance(exc, Error) else "读取存储设置失败"
         return batch_status(batch, "waiting", f"排队等待存储目标：{description}", delay=INTERVAL)
@@ -2694,7 +2746,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif mode == "local":
                     try:
                         MEDIA_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-                        migrate_legacy_media(MEDIA_DIR)
+                        migrate_local_media(MEDIA_DIR)
                     except OSError:
                         raise Error("无法创建本地媒体目录") from None
                     update_settings(storage_mode="local")
