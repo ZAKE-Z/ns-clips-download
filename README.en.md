@@ -2,32 +2,51 @@
 
 English · [简体中文](README.md)
 
-Browse and back up your **Nintendo Switch 2 cloud album** (videos and screenshots) on a headless Debian host. The dashboard supports previews, status filters, batch downloads with restart recovery, per-file failure retries, automatic syncing, and SHA-256-verified WebDAV or local-folder backups. The original Switch has no cloud album and is not supported.
+Browse and back up your **Nintendo Switch 2 cloud album** (videos and screenshots) on a headless Linux host. The dashboard supports previews, status filters, batch downloads with restart recovery, per-file failure retries, automatic syncing, and SHA-256-verified WebDAV or local-folder backups. The original Switch has no cloud album and is not supported.
 
 Nintendo's API does not expose the console's original filenames: files are named after the game, a short hash of the capture ID, and the UTC capture time, filed by game folder.
 
-## Quick start
-
-1. Requires Debian 13, Python 3, systemd, Node.js 22+, and npm. Run `sudo sh install.sh`. If a proxy is needed, set `NINTENDO_PROXY` in `/etc/nintendo-album.env` and restart the service.
-2. The service uses host networking by default and opens no extra ports. Reach it through a trusted SSH account's tunnel: `ssh -N -L 127.0.0.1:18766:/run/nintendo-album/admin.sock YOUR_ADMIN@YOUR_SERVER`, then open `http://127.0.0.1:18766/`. If that user is not root, an administrator must explicitly grant socket access; never make the socket world-writable.
-3. Open **System Settings → Nintendo sign-in**, read and accept the authentication note, then open Nintendo's official sign-in page. After signing in, on the "Linking an External Account" page **right-click the "Select this person" button and copy the link address**, paste it into the dashboard, and submit. The link is valid for 10 minutes and carries only this authorization; never post it in chats or logs. The third-party authentication service used by [nxapi](https://github.com/samuelthomas2774/nxapi#coral-client-authentication) receives Nintendo-issued identity tokens containing account identifiers; renewals may also rely on it.
-4. In **Storage**, pick the backup destination: the local folder (`/data/media`) by default, or WebDAV with your own credentials (HTTPS recommended). Videos and screenshots sync automatically every 5 minutes once storage is configured. Nintendo keeps only the latest 100 album items for up to 30 days.
-
 ## Docker deployment
 
-Image: `ghcr.io/zake-z/ns2-clip-download` (built by GitHub Actions, amd64). The bundled `compose.yaml` presets `PORT=8092` (host networking listens directly on host port 8092). For bridge port mapping, comment out `network_mode`, enable `ports: ["8092:80"]`, and set `TRUSTED_SUBNETS` (for example `172.16.0.0/12`; with bridge, all forwarded clients share the docker gateway IP, so subnet gating applies to the docker network rather than individual clients). `/data/media` is a required mapping. Deployment parameters (port, proxy, trusted subnets) are pre-declared in `.env.example`; copy it to `.env` and edit values only.  `/data/config` keeps the database, nxapi session, and credentials.
+Image: `ghcr.io/zake-z/ns-gallery-dl` (built by GitHub Actions, amd64). Default container name: `nsclip`. Default host port **8092** maps to container port **8092**.
+
+The bundled `compose.yaml` and the image preset `PORT`, `PROXY`, and `TRUSTED_SUBNETS`; leave `PROXY` empty to disable the proxy. `/data/media` is a required mapping. `/data/config` is optional and keeps the database, nxapi session, and credentials; without it, data inside the container is lost when the container is removed. Private LAN and loopback clients are allowed by default, including bridge port mappings; set `TRUSTED_SUBNETS` only for additional source networks. Storage defaults to the local folder (`/data/media`) and can be switched to WebDAV.
+
+```yaml
+services:
+  nsclip:
+    image: ghcr.io/zake-z/ns-gallery-dl:latest
+    container_name: nsclip
+    ports:
+      - "8092:8092"
+    environment:
+      PORT: "8092"          # container listen port (fixed at 8092)
+      PROXY: ""             # optional HTTP proxy; leave empty for direct connection
+      TRUSTED_SUBNETS: ""   # optional extra trusted subnets
+    volumes:
+      - ./ns-clips-media:/data/media     # required
+      # - ./ns-clips-config:/data/config # optional
+    restart: unless-stopped
+```
 
 ```sh
-mkdir -p switch2-media switch2-config
-cp .env.example .env      # every deployment knob is pre-declared here
-# edit .env: PORT is the only value you normally change
+mkdir -p ns-clips-media
+cp .env.example .env
+# edit .env: PORT is the host port (default 8092); PROXY blank = no proxy
 docker compose up -d
 # open http://<host-ip>:8092/
 ```
 
 ## Daily use
 
-- Click a thumbnail to preview (images and playable videos); filter by type or backup status, then select and download. Normal downloads skip previously backed-up items; **Force redownload** restores missing backups without overwriting a conflicting file of the same name.
-- **Task history** shows per-file failure reasons with retry controls; tasks resume after a restart, and complete staged files go straight to upload. Clearing failure history keeps retryable entries and never deletes media.
-- **Clean staging** deletes staged videos only after verifying the backup copy against the original SHA-256. Screenshots, cloud files, backup files, and history are never deleted.
-- Captures marked by Nintendo as upload failures cannot be downloaded; re-upload them from the console.
+1. Open **System Settings → Nintendo sign-in**, read and accept the authentication note, then open Nintendo's official sign-in page. After signing in, on the "Linking an External Account" page **right-click the "Select this person" button and copy the link address**, paste it into the dashboard, and submit. The link is valid for 10 minutes and carries only this authorization; never post it in chats or logs. The third-party authentication service used by [nxapi](https://github.com/samuelthomas2774/nxapi#coral-client-authentication) receives Nintendo-issued identity tokens containing account identifiers; renewals may also rely on it.
+2. In **Storage**, pick the backup destination: the local folder (`/data/media`) by default, or WebDAV with your own credentials (HTTPS recommended). Videos and screenshots sync automatically every 5 minutes once storage is configured. Nintendo keeps only the latest 100 album items for up to 30 days.
+3. Click a thumbnail to preview; filter by type or backup status, then select and download. Normal downloads skip previously backed-up items; **Force redownload** restores missing backups without overwriting a conflicting file of the same name.
+4. **Task history** shows per-file failure reasons with retry controls; tasks resume after a restart. **Clean staging** deletes staged videos only after verifying the backup copy against SHA-256. Screenshots, cloud files, backup files, and history are never deleted.
+
+## Code provenance
+
+- The management UI, gallery interactions, persistent task queue, WebDAV verification, and local cleanup logic in `nintendo-admin.py` are reused from the [ZAKE-Z/ps-clips-download Linux dashboard](https://github.com/ZAKE-Z/ps-clips-download); sign-in and media sources have been replaced.
+- The PS5 fork originates from [CallMeTak/playstation-clip-viewer](https://github.com/CallMeTak/playstation-clip-viewer). This project does not execute or bundle upstream Flutter code and does not call Sony sign-in, the PSN gallery API, or PS5 services.
+- `nintendo-core.py` invokes the separately installed [nxapi](https://github.com/samuelthomas2774/nxapi) (AGPL-3.0-or-later) CLI for `nso auth` and `nso album`; this repository does not bundle its implementation or dependencies. Nintendo does not publish an official album API for this tool; compatibility depends on the service.
+- This is an unofficial tool and is not affiliated with Nintendo or Sony.

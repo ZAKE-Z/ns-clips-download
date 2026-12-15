@@ -5,7 +5,9 @@ RUN apt-get update \
 ENV PYTHONUNBUFFERED=1 \
     CONFIG_DIR=/data/config \
     MEDIA_DIR=/data/media \
-    PORT=80
+    PORT=8092 \
+    PROXY= \
+    TRUSTED_SUBNETS=
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --ignore-scripts --no-audit --no-fund
@@ -16,5 +18,5 @@ RUN useradd --system --uid 1001 --home-dir /var/lib/nintendo-album --no-create-h
  && chown -R nintendo-album:nintendo-album /data \
  && chmod 0755 entrypoint.sh
 VOLUME ["/data/media"]
-EXPOSE 80
+EXPOSE 8092
 ENTRYPOINT ["./entrypoint.sh"]

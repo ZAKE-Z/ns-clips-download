@@ -19,7 +19,7 @@ RUNTIME = Path(os.getenv("NINTENDO_RUNTIME", "/run/nintendo-album"))
 NX = [os.getenv("NINTENDO_NODE", "/opt/nintendo-album/node"),
       os.getenv("NINTENDO_NXAPI_JS",
                 "/opt/nintendo-album/node_modules/nxapi/bin/nxapi.js")]
-PROXY = os.getenv("PROXY", "")
+PROXY = os.getenv("PROXY", "").strip()
 LOGIN = {}
 
 

@@ -2243,13 +2243,37 @@ class Handler(BaseHTTPRequestHandler):
             return host in HOSTS
         if not host:
             return False
-        # Use the port this connection was actually accepted on (env PORT in
-        # containers), not the legacy LAN-TLS constant.
-        port = self.server.server_address[1]
-        allowed = {f"{self.connection.getsockname()[0]}:{port}",
-                   f"{self.server.dns_name}:{port}"}
-        allowed |= {f"{h}:{port}" for h in PUBLIC_HOSTS} | set(PUBLIC_HOSTS)
-        return host.lower() in {h.lower() for h in allowed}
+        authority = host.strip().lower()
+        if authority.startswith("["):
+            close = authority.find("]")
+            if close < 0:
+                return False
+            hostname = authority[1:close]
+        else:
+            hostname = authority.rsplit(":", 1)[0]
+        hostname = hostname.rstrip(".")
+        if not hostname:
+            return False
+        # IP literals cannot be used for DNS rebinding; allow them directly
+        # (bridge port mappings may change the port seen on the host side).
+        try:
+            ipaddress.ip_address(hostname)
+            return True
+        except ValueError:
+            pass
+        allowed = {self.server.dns_name.lower(), "localhost"}
+        for item in PUBLIC_HOSTS:
+            value = item.strip().lower().rstrip(".")
+            if value.startswith("["):
+                close = value.find("]")
+                allowed.add(value[1:close] if close > 0 else value)
+            else:
+                allowed.add(value.rsplit(":", 1)[0])
+                allowed.add(value)
+        if hostname in allowed:
+            return True
+        # Single-label LAN hostnames (fnOS/NAS device names) and mDNS names.
+        return "." not in hostname or hostname.endswith((".local", ".lan", ".home.arpa"))
 
     def authenticated(self):
         if not getattr(self.server, "lan", False):
@@ -2576,22 +2600,6 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         return conn, addr
 
 
-def directly_connected_lan(peer, local):
-    remote, address = map(ipaddress.IPv4Address, (peer, local))
-    if not any(remote in net and address in net for net in LAN_RANGES):
-        return False
-    # Kernel-provided on-link routes follow the current static or DHCP subnet.
-    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
-        _, dest, gateway, flags, _, _, _, mask, *_ = line.split()
-        if gateway != "00000000" or dest == "00000000" or not int(flags, 16) & 1:
-            continue
-        decode = lambda field: int.from_bytes(bytes.fromhex(field), "little")
-        net, bits = decode(dest), decode(mask)
-        if int(remote) & bits == net and int(address) & bits == net:
-            return True
-    return False
-
-
 class _TcpBase(socketserver.ThreadingMixIn, socketserver.TCPServer):
     """Shared TCP plumbing for the LAN-TLS and plain-HTTP listeners."""
 
@@ -2632,15 +2640,22 @@ class _TcpBase(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def reachable_client(peer, local):
-    """Private directly-connected LAN, loopback (SSH tunnels), or configured subnets."""
-    a, b = ipaddress.ip_address(peer), ipaddress.ip_address(local)
+    """Private LAN/loopback clients (including Docker bridge NAT) or configured subnets."""
+    try:
+        a = ipaddress.ip_address(peer)
+        b = ipaddress.ip_address(local)
+    except ValueError:
+        return False
     if a.is_loopback and b.is_loopback:
         return True
-    if any(a in net for net in TRUSTED_SUBNETS):
-        # Bridge deployments: forwarded clients share the docker gateway IP,
-        # so this gates the docker network, not individual real clients.
+    # Direct LAN connections and Docker bridge port mappings: the source is
+    # the LAN client (or docker gateway) and the local address is the container
+    # bridge IP. Both are private, even when they are in different subnets.
+    if a.version == 4 and any(a in net for net in LAN_RANGES):
         return True
-    return directly_connected_lan(peer, local)
+    if any(a in net for net in TRUSTED_SUBNETS):
+        return True
+    return False
 
 
 class LanServer(_TcpBase):
