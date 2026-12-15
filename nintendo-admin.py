@@ -185,46 +185,168 @@ def destination_key(kind, dest):
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
+def _same_file_hash(path, size, digest):
+    try:
+        return path.is_file() and path.stat().st_size == size and hash_file(path) == digest
+    except OSError:
+        return False
+
+
+def _local_duplicate(folder, size, digest, exclude=None):
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return None
+    for candidate in entries:
+        if candidate == exclude:
+            continue
+        if _same_file_hash(candidate, size, digest):
+            return candidate
+    return None
+
+
+def _next_target(folder, name, size, digest):
+    target = folder / name
+    if not target.exists():
+        return target, False
+    if _same_file_hash(target, size, digest):
+        return target, True
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for index in range(2, 10000):
+        candidate = folder / f"{stem}_{index}{suffix}"
+        if not candidate.exists():
+            return candidate, False
+        if _same_file_hash(candidate, size, digest):
+            return candidate, True
+    raise Error("同名文件过多，无法重命名保存")
+
+def _legacy_duplicate(root, game, name, size, digest):
+    legacy = Path(root) / "Nintendo Switch 2" / game / name
+    return legacy if _same_file_hash(legacy, size, digest) else None
+
+
+def _migrate_legacy_file(root, game, name, target, size, digest):
+    """Move an identical old-layout file to the direct game folder."""
+    legacy = _legacy_duplicate(root, game, name, size, digest)
+    if legacy is None:
+        return False
+    try:
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.replace(legacy, target)
+        try:
+            os.chmod(target, 0o644)
+        except OSError:
+            pass
+        for folder in (legacy.parent, legacy.parent.parent):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        return True
+    except OSError:
+        # An identical copy already exists in the old layout; do not create a second one.
+        return True
+
+
+def local_backup_has(dest_dir, relative, digest, size):
+    root = Path(dest_dir)
+    if _same_file_hash(root / relative, size, digest):
+        return True
+    if len(relative.parts) == 2:
+        game = relative.parts[0]
+        if _local_duplicate(root / game, size, digest) is not None:
+            return True
+        legacy = root / "Nintendo Switch 2" / game
+        if _local_duplicate(legacy, size, digest) is not None:
+            return True
+    return False
+
+
+def migrate_legacy_media(root):
+    legacy_root = Path(root) / "Nintendo Switch 2"
+    if not legacy_root.is_dir():
+        return
+    try:
+        files = [p for p in legacy_root.rglob("*") if p.is_file() and not p.is_symlink()]
+    except OSError:
+        return
+    for path in files:
+        relative = path.relative_to(legacy_root)
+        if len(relative.parts) != 2:
+            continue
+        target = Path(root) / relative
+        try:
+            if target.exists():
+                if _same_file_hash(target, path.stat().st_size, hash_file(path)):
+                    path.unlink()
+                continue
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            os.replace(path, target)
+            try:
+                os.chmod(target, 0o644)
+            except OSError:
+                pass
+        except OSError:
+            continue
+    for folder in sorted((p for p in legacy_root.rglob("*") if p.is_dir()), reverse=True):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    try:
+        legacy_root.rmdir()
+    except OSError:
+        pass
+
+
 def store_backup(kind, dest, local, digest, report=None):
     """Copy/upload one staged capture to the active destination and verify."""
     game, name = local.parts
-    size = (LIBRARY / local).stat().st_size
+    source = LIBRARY / local
+    size = source.stat().st_size
     if kind == "webdav":
         if report:
             report.phase("连接 WebDAV", filename=name)
         dav_upload(dest, local, digest, report)
         return
-    folder = Path(dest["dir"]) / game
-    target = folder / name
+    root = Path(dest["dir"])
+    folder = root / game
     if report:
         report.phase("复制到本地目录", size, name)
     try:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target.is_file() and hash_file(target) == digest:
+        folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+        try:
+            os.chmod(folder, 0o755)
+        except OSError:
+            pass
+        target, duplicate = _next_target(folder, name, size, digest)
+        if duplicate:
             return
+        if not target.exists():
+            if _local_duplicate(folder, size, digest) is not None:
+                return
+            if _migrate_legacy_file(root, game, name, target, size, digest):
+                return
         temp = None
         try:
             if shutil.disk_usage(folder).free < max(MIN_FREE, size + MIN_FREE // 2):
                 raise Error("剩余空间不足，保留已有文件")
-            with (LIBRARY / local).open("rb") as source, \
+            with source.open("rb") as src, \
                     tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
                 temp = Path(out.name)
-                shutil.copyfileobj(source, out, length=1024 * 1024)
+                shutil.copyfileobj(src, out, length=1024 * 1024)
                 out.flush()
                 os.fsync(out.fileno())
             if hash_file(temp) != digest:
                 raise Error("复制结果与暂存文件不一致")
-            try:
-                os.link(temp, target)
-            except FileExistsError:
-                if hash_file(target) != digest:
-                    raise Error("同名文件内容不同，未覆盖也未改名") from None
+            os.chmod(temp, 0o644)
+            temp.replace(target)
+            temp = None
         finally:
             if temp is not None:
                 temp.unlink(missing_ok=True)
-    except OSError:
-        raise Error("本地目录复制失败") from None
-
+    except OSError as exc:
+        raise Error(f"本地目录复制失败：{{exc.strerror or exc}}") from None
 
 def admin_verifier():
     raw = json.loads((STATE / "admin-verifier.json").read_bytes())
@@ -607,7 +729,8 @@ def sync(mode, selected=None):
         if dest_kind == "webdav":
             dav_check(dest)
         else:
-            Path(dest["dir"]).mkdir(mode=0o700, parents=True, exist_ok=True)
+            Path(dest["dir"]).mkdir(mode=0o755, parents=True, exist_ok=True)
+            migrate_legacy_media(dest["dir"])
     except (Error, OSError) as exc:
         return f"禁止下载：备份目标不可用：{exc}"
     dest_id = destination_key(dest_kind, dest)
@@ -709,8 +832,7 @@ def cleanup_staging(selected):
                 if not dav_verify(dest, target, before.st_size, digest, check):
                     raise Error("WebDAV 副本与暂存不一致")
             else:
-                target = Path(dest["dir"]) / relative
-                if not target.is_file() or hash_file(target) != digest:
+                if not local_backup_has(dest["dir"], relative, digest, before.st_size):
                     raise Error("本地目录副本与暂存不一致")
             after = path.stat()
             if (before.st_ino, before.st_dev, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
@@ -854,7 +976,8 @@ def run_batch(batch):
         if dest_kind == "webdav":
             dav_check(dest)
         else:
-            Path(dest["dir"]).mkdir(mode=0o700, parents=True, exist_ok=True)
+            Path(dest["dir"]).mkdir(mode=0o755, parents=True, exist_ok=True)
+            migrate_legacy_media(dest["dir"])
     except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         description = str(exc) if isinstance(exc, Error) else "读取存储设置失败"
         return batch_status(batch, "waiting", f"排队等待存储目标：{description}", delay=INTERVAL)
@@ -2570,7 +2693,8 @@ class Handler(BaseHTTPRequestHandler):
                     notice = "WebDAV 连接测试通过，已设为备份目标。配置已加密保存；无 systemd-creds 的环境保存为 0600 文件。"
                 elif mode == "local":
                     try:
-                        MEDIA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        MEDIA_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+                        migrate_legacy_media(MEDIA_DIR)
                     except OSError:
                         raise Error("无法创建本地媒体目录") from None
                     update_settings(storage_mode="local")

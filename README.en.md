@@ -4,7 +4,7 @@ English · [简体中文](README.md)
 
 Browse and back up your **Nintendo Switch 2 cloud album** (videos and screenshots) on a headless Linux host. The dashboard supports previews, status filters, batch downloads with restart recovery, per-file failure retries, automatic syncing, and SHA-256-verified WebDAV or local-folder backups. The original Switch has no cloud album and is not supported.
 
-Nintendo's API does not expose the console's original filenames: files are named after the game, a short hash of the capture ID, and the UTC capture time, filed by game folder.
+Nintendo's API does not expose the console's original filenames: files are named after the game, a short hash of the capture ID, and the UTC capture time, filed directly as `/data/media/<game>/<file>`. Older `Nintendo Switch 2/<game>/` folders are migrated automatically. Identical files are skipped by SHA-256; same-name files with different content are saved with a `_2` suffix.
 
 ## Docker deployment
 
